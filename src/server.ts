@@ -1,97 +1,59 @@
-import http from "http";
+import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { randomUUID } from "crypto";
-
-interface Player {
-  id: string;
-  name: string;
-  lore: number;
-  connected?: boolean;
-}
+import type {
+  BestOfFormat,
+  ClientWsMessage,
+  MatchState,
+  Player,
+  ServerWsMessage,
+} from "./types.js";
 
 interface RoomPlayerEntry {
   player: Player;
   socketId: string | null;
-  disconnectTimer?: NodeJS.Timeout;
+  disconnectTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface Room {
   code: string;
-  maxPlayers: number;
+  maxPlayers: 2 | 3 | 4;
   players: Map<string, RoomPlayerEntry>;
+  match: MatchState;
 }
 
 interface SocketMeta {
   socketId: string;
-  roomCode: string | null;
   playerId: string | null;
+  roomCode: string | null;
 }
-
-type ClientWsMessage =
-  | {
-      type: "CREATE_ROOM";
-      roomCode: string;
-      playerName: string;
-      maxPlayers?: number;
-    }
-  | {
-      type: "JOIN_ROOM";
-      roomCode: string;
-      playerName: string;
-    }
-  | {
-      type: "UPDATE_LORE";
-      roomCode: string;
-      lore: number;
-    }
-  | {
-      type: "RESET_GAME";
-      roomCode: string;
-    };
-
-type ServerWsMessage =
-  | {
-      type: "ROOM_JOINED";
-      playerId: string;
-      players: Player[];
-    }
-  | {
-      type: "ROOM_STATE";
-      players: Player[];
-    }
-  | {
-      type: "ERROR";
-      message: string;
-    };
 
 const PORT = Number(process.env.PORT ?? process.env.WS_PORT ?? 8080);
 const DISCONNECT_GRACE_MS = 5_000;
 
-// Serwer HTTP dla healthchecków Rendera
-const server = http.createServer((req, res) => {
-  if (req.url === "/health" || req.url === "/") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", rooms: rooms.size }));
-    return;
-  }
-
-  res.writeHead(404);
-  res.end("Not found");
-});
-
-// Podpinamy WebSocketServer do tego samego serwera HTTP
-const wss = new WebSocketServer({ server });
 const rooms = new Map<string, Room>();
 const socketsById = new Map<string, WebSocket>();
-const socketMeta = new WeakMap<WebSocket, SocketMeta>();
+const socketMetaById = new Map<string, SocketMeta>();
 
-function send(ws: WebSocket, message: ServerWsMessage) {
-  if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(message));
+function normalizeCode(raw: string): string {
+  return raw.trim().toUpperCase();
+}
+
+function normalizeName(raw: string): string {
+  return raw.trim().slice(0, 24) || "Gracz";
+}
+
+function winsNeeded(bestOf: BestOfFormat): number {
+  return Math.ceil(bestOf / 2);
+}
+
+function send(socket: WebSocket, message: ServerWsMessage) {
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(message));
   }
 }
 
-function getRoomPlayers(room: Room): Player[] {
+function getPlayersList(room: Room): Player[] {
   return Array.from(room.players.values()).map((entry) => ({
     ...entry.player,
     connected: entry.socketId !== null,
@@ -99,149 +61,152 @@ function getRoomPlayers(room: Room): Player[] {
 }
 
 function broadcastRoomState(room: Room) {
-  const players = getRoomPlayers(room);
+  const payload: ServerWsMessage = {
+    type: "ROOM_STATE",
+    players: getPlayersList(room),
+    match: {
+      bestOf: room.match.bestOf,
+      wins: { ...room.match.wins },
+    },
+  };
+
   for (const entry of room.players.values()) {
     if (!entry.socketId) continue;
-
     const socket = socketsById.get(entry.socketId);
     if (socket) {
-      send(socket, { type: "ROOM_STATE", players });
+      send(socket, payload);
     }
   }
 }
 
-function clearDisconnectTimer(entry: RoomPlayerEntry) {
+function attachSocketToEntry(
+  room: Room,
+  entry: RoomPlayerEntry,
+  socket: WebSocket,
+  meta: SocketMeta,
+  isCreate: boolean,
+) {
   if (entry.disconnectTimer) {
     clearTimeout(entry.disconnectTimer);
-    entry.disconnectTimer = undefined;
+    entry.disconnectTimer = null;
   }
-}
 
-function normalizeCode(code: string): string {
-  return code.trim().toUpperCase();
-}
+  entry.socketId = meta.socketId;
+  entry.player.connected = true;
 
-function normalizeMaxPlayers(value?: number): 2 | 3 | 4 {
-  if (value === 2 || value === 3 || value === 4) {
-    return value;
+  if (room.match.wins[entry.player.id] === undefined) {
+    room.match.wins[entry.player.id] = 0;
   }
-  return 2;
+
+  meta.playerId = entry.player.id;
+  meta.roomCode = room.code;
+
+  send(socket, {
+    type: isCreate ? "ROOM_JOINED" : "ROOM_JOINED",
+    playerId: entry.player.id,
+    players: getPlayersList(room),
+    match: {
+      bestOf: room.match.bestOf,
+      wins: { ...room.match.wins },
+    },
+  });
+
+  broadcastRoomState(room);
 }
 
-function clampLore(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(20, Math.round(value)));
+function findReusableDisconnectedSlot(
+  room: Room,
+  playerName: string,
+): RoomPlayerEntry | undefined {
+  for (const entry of room.players.values()) {
+    if (entry.socketId === null && entry.player.name === playerName) {
+      return entry;
+    }
+  }
+  return Array.from(room.players.values()).find((e) => e.socketId === null);
 }
 
 function handleCreateRoom(
-  ws: WebSocket,
+  socket: WebSocket,
   meta: SocketMeta,
   msg: Extract<ClientWsMessage, { type: "CREATE_ROOM" }>,
 ) {
   const code = normalizeCode(msg.roomCode);
-  const name = msg.playerName.trim();
-  const maxPlayers = normalizeMaxPlayers(msg.maxPlayers);
+  const name = normalizeName(msg.playerName);
+  const maxPlayers: 2 | 3 | 4 =
+    msg.maxPlayers === 3 || msg.maxPlayers === 4 ? msg.maxPlayers : 2;
 
-  if (!code || !name) {
-    send(ws, { type: "ERROR", message: "Nieprawidłowy kod pokoju lub nazwa." });
-    return;
-  }
-
-  const existingRoom = rooms.get(code);
-  if (existingRoom) {
-    const hasActiveSocket = Array.from(existingRoom.players.values()).some(
-      (entry) => entry.socketId !== null,
-    );
-
-    if (hasActiveSocket) {
-      send(ws, { type: "ERROR", message: `Pokój ${code} już istnieje.` });
-      return;
-    }
-
-    for (const entry of existingRoom.players.values()) {
-      clearDisconnectTimer(entry);
-    }
-    rooms.delete(code);
-  }
-
-  const playerId = randomUUID();
-  const room: Room = {
-    code,
-    maxPlayers,
-    players: new Map(),
-  };
-
-  room.players.set(playerId, {
-    player: { id: playerId, name, lore: 0 },
-    socketId: meta.socketId,
-  });
-
-  rooms.set(code, room);
-  meta.roomCode = code;
-  meta.playerId = playerId;
-
-  const players = getRoomPlayers(room);
-  send(ws, { type: "ROOM_JOINED", playerId, players });
-  broadcastRoomState(room);
-}
-
-function handleJoinRoom(
-  ws: WebSocket,
-  meta: SocketMeta,
-  msg: Extract<ClientWsMessage, { type: "JOIN_ROOM" }>,
-) {
-  const code = normalizeCode(msg.roomCode);
-  const name = msg.playerName.trim();
-
-  if (!code || !name) {
-    send(ws, { type: "ERROR", message: "Nieprawidłowy kod pokoju lub nazwa." });
-    return;
-  }
-
-  const room = rooms.get(code);
+  let room = rooms.get(code);
   if (!room) {
-    send(ws, { type: "ERROR", message: `Pokój ${code} nie istnieje.` });
-    return;
+    room = {
+      code,
+      maxPlayers,
+      players: new Map(),
+      match: { bestOf: 1, wins: {} },
+    };
+    rooms.set(code, room);
   }
 
-  // Przejmij rozłączony slot (StrictMode / szybkie F5) zamiast tworzyć duplikat
-  const existingDisconnected = Array.from(room.players.entries()).find(
-    ([, entry]) =>
-      entry.socketId === null &&
-      entry.player.name.toLowerCase() === name.toLowerCase(),
-  );
-
-  if (existingDisconnected) {
-    const [existingPlayerId, entry] = existingDisconnected;
-    clearDisconnectTimer(entry);
-
-    entry.socketId = meta.socketId;
-    meta.roomCode = code;
-    meta.playerId = existingPlayerId;
-
-    const players = getRoomPlayers(room);
-    send(ws, { type: "ROOM_JOINED", playerId: existingPlayerId, players });
-    broadcastRoomState(room);
+  const reusable = findReusableDisconnectedSlot(room, name);
+  if (reusable) {
+    reusable.player.name = name;
+    attachSocketToEntry(room, reusable, socket, meta, true);
     return;
   }
 
   if (room.players.size >= room.maxPlayers) {
-    send(ws, { type: "ERROR", message: `Pokój ${code} jest już pełny.` });
+    send(socket, { type: "ERROR", message: "Pokój jest już pełny." });
     return;
   }
 
   const playerId = randomUUID();
-  room.players.set(playerId, {
-    player: { id: playerId, name, lore: 0 },
+  const entry: RoomPlayerEntry = {
+    player: { id: playerId, name, lore: 0, connected: true },
     socketId: meta.socketId,
-  });
+    disconnectTimer: null,
+  };
+  room.players.set(playerId, entry);
+  room.match.wins[playerId] = 0;
 
-  meta.roomCode = code;
-  meta.playerId = playerId;
+  attachSocketToEntry(room, entry, socket, meta, true);
+}
 
-  const players = getRoomPlayers(room);
-  send(ws, { type: "ROOM_JOINED", playerId, players });
-  broadcastRoomState(room);
+function handleJoinRoom(
+  socket: WebSocket,
+  meta: SocketMeta,
+  msg: Extract<ClientWsMessage, { type: "JOIN_ROOM" }>,
+) {
+  const code = normalizeCode(msg.roomCode);
+  const name = normalizeName(msg.playerName);
+  const room = rooms.get(code);
+
+  if (!room) {
+    send(socket, { type: "ERROR", message: "Pokój nie istnieje." });
+    return;
+  }
+
+  const reusable = findReusableDisconnectedSlot(room, name);
+  if (reusable) {
+    reusable.player.name = name;
+    attachSocketToEntry(room, reusable, socket, meta, false);
+    return;
+  }
+
+  if (room.players.size >= room.maxPlayers) {
+    send(socket, { type: "ERROR", message: "Pokój jest już pełny." });
+    return;
+  }
+
+  const playerId = randomUUID();
+  const entry: RoomPlayerEntry = {
+    player: { id: playerId, name, lore: 0, connected: true },
+    socketId: meta.socketId,
+    disconnectTimer: null,
+  };
+  room.players.set(playerId, entry);
+  room.match.wins[playerId] = 0;
+
+  attachSocketToEntry(room, entry, socket, meta, false);
 }
 
 function handleUpdateLore(
@@ -255,7 +220,7 @@ function handleUpdateLore(
   const entry = room.players.get(meta.playerId);
   if (!entry) return;
 
-  entry.player.lore = clampLore(msg.lore);
+  entry.player.lore = Math.max(0, Math.min(20, Math.round(msg.lore)));
   broadcastRoomState(room);
 }
 
@@ -267,35 +232,136 @@ function handleResetGame(meta: SocketMeta, roomCodeRaw: string) {
   for (const entry of room.players.values()) {
     entry.player.lore = 0;
   }
+
+  const nextWins: Record<string, number> = {};
+  for (const playerId of room.players.keys()) {
+    nextWins[playerId] = 0;
+  }
+  room.match.wins = nextWins;
+
   broadcastRoomState(room);
 }
 
-wss.on("connection", (ws: WebSocket) => {
-  const socketId = randomUUID();
-  const meta: SocketMeta = {
-    socketId,
-    roomCode: null,
-    playerId: null,
+function handleFlipCoin(
+  socket: WebSocket,
+  meta: SocketMeta,
+  roomCodeRaw: string,
+) {
+  const code = normalizeCode(roomCodeRaw || meta.roomCode || "");
+  const room = rooms.get(code);
+  if (!room) return;
+
+  const activePlayers = Array.from(room.players.values()).filter(
+    (entry) => entry.socketId !== null,
+  );
+
+  if (activePlayers.length < 2) {
+    send(socket, {
+      type: "ERROR",
+      message: "Rzut monetą jest dostępny dopiero, gdy dołączy przeciwnik.",
+    });
+    return;
+  }
+
+  const winnerEntry =
+    activePlayers[Math.floor(Math.random() * activePlayers.length)];
+
+  const message: ServerWsMessage = {
+    type: "COIN_FLIPPED",
+    result: {
+      winnerId: winnerEntry.player.id,
+      winnerName: winnerEntry.player.name,
+      timestamp: Date.now(),
+    },
   };
 
-  socketsById.set(socketId, ws);
-  socketMeta.set(ws, meta);
+  for (const entry of room.players.values()) {
+    if (!entry.socketId) continue;
+    const targetSocket = socketsById.get(entry.socketId);
+    if (targetSocket) {
+      send(targetSocket, message);
+    }
+  }
+}
 
-  ws.on("message", (raw) => {
+function handleSetBestOf(
+  meta: SocketMeta,
+  msg: Extract<ClientWsMessage, { type: "SET_BEST_OF" }>,
+) {
+  const code = normalizeCode(msg.roomCode || meta.roomCode || "");
+  const room = rooms.get(code);
+  if (!room) return;
+  if (msg.bestOf !== 1 && msg.bestOf !== 3 && msg.bestOf !== 5) return;
+
+  const limit = winsNeeded(msg.bestOf);
+  const nextWins: Record<string, number> = {};
+  for (const playerId of room.players.keys()) {
+    nextWins[playerId] = Math.min(room.match.wins[playerId] ?? 0, limit);
+  }
+
+  room.match = { bestOf: msg.bestOf, wins: nextWins };
+  broadcastRoomState(room);
+}
+
+function handleToggleWin(
+  socket: WebSocket,
+  meta: SocketMeta,
+  msg: Extract<ClientWsMessage, { type: "TOGGLE_WIN" }>,
+) {
+  const code = normalizeCode(msg.roomCode || meta.roomCode || "");
+  const room = rooms.get(code);
+  if (!room || !meta.playerId) return;
+
+  if (meta.playerId !== msg.playerId) {
+    send(socket, {
+      type: "ERROR",
+      message: "Możesz zaznaczać gwiazdki tylko dla swojego slotu.",
+    });
+    return;
+  }
+
+  const limit = winsNeeded(room.match.bestOf);
+  const current = room.match.wins[msg.playerId] ?? 0;
+  room.match.wins[msg.playerId] = current >= limit ? 0 : current + 1;
+
+  broadcastRoomState(room);
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/health" || req.url === "/") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", rooms: rooms.size }));
+    return;
+  }
+
+  res.writeHead(404);
+  res.end("Not found");
+});
+
+const wss = new WebSocketServer({ server });
+
+wss.on("connection", (socket) => {
+  const socketId = randomUUID();
+  const meta: SocketMeta = { socketId, playerId: null, roomCode: null };
+
+  socketsById.set(socketId, socket);
+  socketMetaById.set(socketId, meta);
+
+  socket.on("message", (raw) => {
     let data: ClientWsMessage;
     try {
       data = JSON.parse(raw.toString()) as ClientWsMessage;
     } catch {
-      send(ws, { type: "ERROR", message: "Niepoprawny format JSON." });
+      send(socket, { type: "ERROR", message: "Niepoprawny format JSON." });
       return;
     }
 
     switch (data.type) {
       case "CREATE_ROOM":
-        handleCreateRoom(ws, meta, data);
+        handleCreateRoom(socket, meta, data);
         break;
       case "JOIN_ROOM":
-        handleJoinRoom(ws, meta, data);
+        handleJoinRoom(socket, meta, data);
         break;
       case "UPDATE_LORE":
         handleUpdateLore(meta, data);
@@ -303,51 +369,51 @@ wss.on("connection", (ws: WebSocket) => {
       case "RESET_GAME":
         handleResetGame(meta, data.roomCode);
         break;
-      default:
-        send(ws, { type: "ERROR", message: "Nieznany typ wiadomości." });
+      case "FLIP_COIN":
+        handleFlipCoin(socket, meta, data.roomCode);
+        break;
+      case "SET_BEST_OF":
+        handleSetBestOf(meta, data);
+        break;
+      case "TOGGLE_WIN":
+        handleToggleWin(socket, meta, data);
         break;
     }
   });
 
-  ws.on("close", () => {
+  socket.on("close", () => {
     socketsById.delete(socketId);
+    socketMetaById.delete(socketId);
 
-    const { roomCode, playerId } = meta;
-    if (!roomCode || !playerId) return;
+    if (!meta.roomCode || !meta.playerId) return;
+    const room = rooms.get(meta.roomCode);
+    if (!room) return;
 
-    const room = rooms.get(roomCode);
-    const entry = room?.players.get(playerId);
-    if (!room || !entry) return;
-
-    // Ignoruj zamknięcie starego gniazda, jeśli gracz ma już nowe połączenie
-    if (entry.socketId !== socketId) return;
+    const entry = room.players.get(meta.playerId);
+    if (!entry || entry.socketId !== socketId) return;
 
     entry.socketId = null;
-    clearDisconnectTimer(entry);
+    entry.player.connected = false;
+    broadcastRoomState(room);
 
     entry.disconnectTimer = setTimeout(() => {
-      const currentRoom = rooms.get(roomCode);
-      const currentEntry = currentRoom?.players.get(playerId);
-      if (!currentRoom || !currentEntry) return;
+      const currentRoom = rooms.get(meta.roomCode!);
+      if (!currentRoom) return;
+      const currentEntry = currentRoom.players.get(meta.playerId!);
+      if (!currentEntry || currentEntry.socketId !== null) return;
 
-      if (currentEntry.socketId === null) {
-        currentRoom.players.delete(playerId);
-        if (currentRoom.players.size === 0) {
-          rooms.delete(roomCode);
-        } else {
-          broadcastRoomState(currentRoom);
-        }
+      currentRoom.players.delete(meta.playerId!);
+      delete currentRoom.match.wins[meta.playerId!];
+
+      if (currentRoom.players.size === 0) {
+        rooms.delete(currentRoom.code);
+      } else {
+        broadcastRoomState(currentRoom);
       }
     }, DISCONNECT_GRACE_MS);
-
-    broadcastRoomState(room);
-  });
-
-  ws.on("error", (err) => {
-    console.error(`[WS ERROR] ${socketId}:`, err);
   });
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Lorcana WS server listening on http://localhost:${PORT}`);
+  console.log(`Lorcana WS server listening on http://0.0.0.0:${PORT}`);
 });
